@@ -6,6 +6,11 @@ struct HomeView: View {
     @State private var isRefreshing: Bool = false
     @State private var autoRefreshTask: Task<Void, Never>?
 
+    // Account pool state (admin only)
+    @State private var accounts: [AccountListItem] = []
+    @State private var todayStats: [String: AccountTodayStats] = [:]
+    @State private var isLoadingAccounts = false
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -27,6 +32,9 @@ struct HomeView: View {
         }
         .task {
             await session.refreshNow()
+            if session.isAdmin {
+                await loadAccounts()
+            }
             startAutoRefresh()
         }
         .onDisappear {
@@ -46,14 +54,6 @@ struct HomeView: View {
                 }
             }
             Spacer()
-            if session.isAdmin {
-                NavigationLink {
-                    AccountPoolView()
-                } label: {
-                    Image(systemName: "server.rack")
-                }
-                .buttonStyle(.borderless)
-            }
             Button(action: manualRefresh) {
                 if isRefreshing {
                     ProgressView().controlSize(.small)
@@ -77,7 +77,47 @@ struct HomeView: View {
                 StatCard(title: "Active Keys", value: "\(stats.activeAPIKeys) / \(stats.totalAPIKeys)", accent: .indigo)
             }
             .padding()
+
+            if session.isAdmin {
+                accountPoolSection
+            }
         }
+    }
+
+    private var accountPoolSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Account Pool")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                Text("(\(accounts.count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if isLoadingAccounts {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if accounts.isEmpty && !isLoadingAccounts {
+                Text("No accounts loaded")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                LazyVStack(spacing: 6) {
+                    ForEach(accounts) { account in
+                        NavigationLink {
+                            AccountDetailView(account: account, todayStats: todayStats[String(account.id)])
+                        } label: {
+                            CompactAccountRow(account: account, stats: todayStats[String(account.id)])
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal)
+        .padding(.bottom)
     }
 
     private var footer: some View {
@@ -112,10 +152,27 @@ struct HomeView: View {
         Task {
             defer { isRefreshing = false }
             await session.refreshNow()
+            if session.isAdmin {
+                await loadAccounts()
+            }
         }
     }
 
-    /// 主 App 打开时的高频自刷新（关闭后停止，不影响 widget）
+    private func loadAccounts() async {
+        isLoadingAccounts = true
+        do {
+            let resp = try await AdminService.shared.fetchAccounts()
+            accounts = resp.items
+            let ids = resp.items.map(\.id)
+            if !ids.isEmpty {
+                todayStats = try await AdminService.shared.fetchBatchTodayStats(accountIDs: ids)
+            }
+        } catch {
+            // Silently fail — account pool is supplementary info
+        }
+        isLoadingAccounts = false
+    }
+
     private func startAutoRefresh() {
         autoRefreshTask?.cancel()
         autoRefreshTask = Task {
@@ -123,7 +180,74 @@ struct HomeView: View {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
                 if Task.isCancelled { break }
                 await session.refreshNow()
+                if session.isAdmin {
+                    await loadAccounts()
+                }
             }
+        }
+    }
+}
+
+private struct CompactAccountRow: View {
+    let account: AccountListItem
+    let stats: AccountTodayStats?
+
+    private var statusColor: Color {
+        switch account.status {
+        case "active": account.schedulable ? .green : .yellow
+        case "error": .red
+        default: .gray
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+
+            Text(account.name)
+                .lineLimit(1)
+                .font(.body)
+
+            Text(account.platform.capitalized)
+                .font(.caption2)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(platformColor.opacity(0.15), in: Capsule())
+                .foregroundStyle(platformColor)
+
+            Spacer()
+
+            if let s = stats {
+                Text(Formatting.shortNumber(s.tokens) + " tok")
+                    .font(.caption)
+                    .monospacedDigit()
+                Text(Formatting.cost(s.cost))
+                    .font(.caption)
+                    .monospacedDigit()
+            }
+
+            if let cc = account.currentConcurrency {
+                Text("\(cc)/\(account.concurrency)")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(cc >= account.concurrency ? .red : .secondary)
+            }
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 8)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var platformColor: Color {
+        switch account.platform {
+        case "openai": .green
+        case "anthropic": .orange
+        case "gemini": .blue
+        case "antigravity": .purple
+        case "bedrock": .teal
+        default: .gray
         }
     }
 }
