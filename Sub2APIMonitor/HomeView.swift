@@ -10,6 +10,17 @@ struct HomeView: View {
     @State private var accounts: [AccountListItem] = []
     @State private var todayStats: [String: AccountTodayStats] = [:]
     @State private var isLoadingAccounts = false
+    @State private var selectedPlatform: String?
+    @State private var accountUsageInfo: [String: AccountUsageInfo] = [:]
+
+    private let platforms = ["openai", "anthropic", "gemini", "antigravity", "bedrock"]
+
+    private var filteredAccounts: [AccountListItem] {
+        if let platform = selectedPlatform {
+            return accounts.filter { $0.platform == platform }
+        }
+        return accounts
+    }
 
     var body: some View {
         NavigationStack {
@@ -34,6 +45,7 @@ struct HomeView: View {
             await session.refreshNow()
             if session.isAdmin {
                 await loadAccounts()
+                await loadAccountUsage()
             }
             startAutoRefresh()
         }
@@ -90,7 +102,7 @@ struct HomeView: View {
                 Text("Account Pool")
                     .font(.subheadline)
                     .fontWeight(.semibold)
-                Text("(\(accounts.count))")
+                Text("(\(filteredAccounts.count))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -99,17 +111,33 @@ struct HomeView: View {
                 }
             }
 
-            if accounts.isEmpty && !isLoadingAccounts {
+            // Platform filter
+            Menu {
+                Button("All Platforms") { selectedPlatform = nil }
+                ForEach(platforms, id: \.self) { p in
+                    Button(p.capitalized) { selectedPlatform = p }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(selectedPlatform?.capitalized ?? "All Platforms")
+                        .font(.caption)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                }
+            }
+            .buttonStyle(.bordered)
+
+            if filteredAccounts.isEmpty && !isLoadingAccounts {
                 Text("No accounts loaded")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 LazyVStack(spacing: 6) {
-                    ForEach(accounts) { account in
+                    ForEach(filteredAccounts) { account in
                         NavigationLink {
                             AccountDetailView(account: account, todayStats: todayStats[String(account.id)])
                         } label: {
-                            CompactAccountRow(account: account, stats: todayStats[String(account.id)])
+                            CompactAccountRow(account: account, stats: todayStats[String(account.id)], usageInfo: accountUsageInfo[String(account.id)])
                         }
                         .buttonStyle(.plain)
                     }
@@ -154,6 +182,7 @@ struct HomeView: View {
             await session.refreshNow()
             if session.isAdmin {
                 await loadAccounts()
+                await loadAccountUsage()
             }
         }
     }
@@ -173,6 +202,26 @@ struct HomeView: View {
         isLoadingAccounts = false
     }
 
+    private func loadAccountUsage() async {
+        let ids = accounts.map(\.id)
+        var results: [String: AccountUsageInfo] = [:]
+        await withTaskGroup(of: (String, AccountUsageInfo?).self) { group in
+            for id in ids {
+                group.addTask {
+                    let key = String(id)
+                    if let usage = try? await AdminService.shared.fetchAccountUsage(accountID: id) {
+                        return (key, usage)
+                    }
+                    return (key, nil)
+                }
+            }
+            for await (key, usage) in group {
+                if let usage { results[key] = usage }
+            }
+        }
+        accountUsageInfo = results
+    }
+
     private func startAutoRefresh() {
         autoRefreshTask?.cancel()
         autoRefreshTask = Task {
@@ -182,6 +231,7 @@ struct HomeView: View {
                 await session.refreshNow()
                 if session.isAdmin {
                     await loadAccounts()
+                    await loadAccountUsage()
                 }
             }
         }
@@ -191,6 +241,7 @@ struct HomeView: View {
 private struct CompactAccountRow: View {
     let account: AccountListItem
     let stats: AccountTodayStats?
+    let usageInfo: AccountUsageInfo?
 
     private var statusColor: Color {
         switch account.status {
@@ -219,6 +270,10 @@ private struct CompactAccountRow: View {
 
             Spacer()
 
+            if let five = usageInfo?.fiveHour {
+                quotaProgressBar(five)
+            }
+
             if let s = stats {
                 Text(Formatting.shortNumber(s.tokens) + " tok")
                     .font(.caption)
@@ -238,6 +293,20 @@ private struct CompactAccountRow: View {
         .padding(.vertical, 5)
         .padding(.horizontal, 8)
         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private func quotaProgressBar(_ progress: AccountUsageProgress) -> some View {
+        HStack(spacing: 3) {
+            Text(String(format: "%.0f%%", progress.utilization))
+                .font(.system(size: 9))
+                .monospacedDigit()
+                .foregroundStyle(progress.utilization > 90 ? .red : progress.utilization > 70 ? .orange : .secondary)
+                .frame(width: 30, alignment: .trailing)
+            ProgressView(value: min(progress.utilization / 100, 1.0))
+                .tint(progress.utilization > 90 ? .red : progress.utilization > 70 ? .orange : .blue)
+                .frame(width: 40)
+        }
     }
 
     private var platformColor: Color {
